@@ -24,6 +24,25 @@ SEED = 42
 LEAD_STRENGTH = 0.85
 
 
+_INT_MM_OK: dict[int, bool] = {}
+
+
+def _int_mm_ok(device: torch.device) -> bool:
+    if device.type != "cuda" or not rocm():
+        return True
+    idx = device.index or 0
+    if idx not in _INT_MM_OK:
+        try:
+            a = torch.zeros((32, 32), device=device, dtype=torch.int8)
+            torch._int_mm(a, a)
+            torch.cuda.synchronize(device)
+            _INT_MM_OK[idx] = True
+        except RuntimeError:
+            logger.info("kiyo-ltx: torch._int_mm unavailable on this GPU, using dequantized linear fallback")
+            _INT_MM_OK[idx] = False
+    return _INT_MM_OK[idx]
+
+
 class Int8Linear(torch.nn.Module):
 
     ROWS = 16384
@@ -47,12 +66,15 @@ class Int8Linear(torch.nn.Module):
             y = torch._weight_int8pack_mm(rows, self.weight, self.weight_scale.to(rows.dtype))
         elif rows.shape[0] <= 16:
             y = rows.float() @ (self.weight.float() * self.weight_scale[:, None]).t()
-        else:
+        elif _int_mm_ok(rows.device):
             s = rows.abs().amax(-1, keepdim=True).float().clamp_min(1e-8) / 127.0
             q = (rows.float() / s).round().clamp(-127, 127).to(torch.int8)
             y = torch._int_mm(q, self.weight.t()).float() * s * self.weight_scale
+        else:
+            w = self.weight.to(rows.dtype) * self.weight_scale.to(rows.dtype)[:, None]
+            y = torch.nn.functional.linear(rows, w)
         if self.lora_a is not None:
-            y = y + (rows.to(self.lora_a.dtype) @ self.lora_a.t() @ self.lora_b.t()).float() * self.lora_scale
+            y = y.float() + (rows.to(self.lora_a.dtype) @ self.lora_a.t() @ self.lora_b.t()).float() * self.lora_scale
         y = y.to(x.dtype)
         if self.bias is not None:
             y = y + self.bias

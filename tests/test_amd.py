@@ -179,3 +179,49 @@ def test_the_apps_amd_meter_reads_the_largest_card(tmp_path):
     m = gui.Meters.__new__(gui.Meters)
     m.gpu, m.psutil, m.amd = None, None, gui._amd_card(tmp_path)
     assert m.text() == "GPU 37%   VRAM 4.3/17 GB"
+
+
+def test_int_mm_ok_noop_on_cuda_and_caches_rocm_failure(monkeypatch):
+    monkeypatch.setattr(ltx, "_INT_MM_OK", {})
+    monkeypatch.setattr(ltx, "rocm", lambda: False)
+    assert ltx._int_mm_ok(torch.device("cpu")) is True
+    assert ltx._int_mm_ok(torch.device("cuda", 0)) is True
+
+    monkeypatch.setattr(ltx, "rocm", lambda: True)
+    calls = []
+
+    def boom(_a, _b):
+        calls.append(1)
+        raise RuntimeError("HIPBLAS_STATUS_INVALID_VALUE")
+
+    monkeypatch.setattr(torch, "zeros", lambda shape, device=None, dtype=None: None)
+    monkeypatch.setattr(torch, "_int_mm", boom)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _d=None: None)
+    assert ltx._int_mm_ok(torch.device("cuda", 0)) is False
+    assert ltx._int_mm_ok(torch.device("cuda", 0)) is False
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("with_lora", [False, True])
+def test_int8_linear_dequant_fallback_matches_fp32(monkeypatch, with_bias, with_lora):
+    monkeypatch.setattr(ltx, "_int_mm_ok", lambda _dev: False)
+    layer = ltx.Int8Linear(16, 24, bias=with_bias)
+    layer.weight.copy_(torch.randint(-100, 100, (24, 16), dtype=torch.int8))
+    layer.weight_scale.copy_(torch.rand(24, dtype=torch.float32) * 0.02 + 0.001)
+    if with_bias:
+        layer.bias.data.copy_(torch.randn(24, dtype=torch.bfloat16) * 0.1)
+    if with_lora:
+        layer.register_buffer("lora_a", torch.randn(4, 16, dtype=torch.bfloat16) * 0.05)
+        layer.register_buffer("lora_b", torch.randn(24, 4, dtype=torch.bfloat16) * 0.05)
+        layer.lora_scale = 0.75
+    x = torch.randn(32, 16, dtype=torch.bfloat16)
+    actual = layer(x)
+    expected = x.float() @ (layer.weight.float() * layer.weight_scale[:, None]).t()
+    if with_lora:
+        expected = expected + (x.float() @ layer.lora_a.float().t() @ layer.lora_b.float().t()) * layer.lora_scale
+    expected = expected.to(torch.bfloat16)
+    if with_bias:
+        expected = expected + layer.bias
+    assert actual.dtype == torch.bfloat16 and actual.shape == (32, 24)
+    torch.testing.assert_close(actual.float(), expected.float(), atol=0.1, rtol=0.05)

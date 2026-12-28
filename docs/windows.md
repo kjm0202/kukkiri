@@ -207,7 +207,9 @@ have both, and updates itself from the AMD downloads. It needs Windows 11 and AM
 (Windows 10 is untested); nothing else needs installing.
 
 The RX 7600 and the Radeon graphics of other recent Ryzen processors (890M / 880M, 860M / 840M, 780M / 760M) are
-included but untested. Built-in graphics are much slower than a graphics card: use kiyo-v4 there. RX 6000 GPUs are not supported.
+included but untested. Built-in graphics are much slower than a graphics card: use kiyo-v4 there. RX 6800 / 6900
+(`gfx1030`) has been tested with both kiyo-v4 and kiyo-ltx-v1.2 (where `hipBLASLt` / `torch._int_mm` is absent,
+kiyo-ltx falls back to dequantized linear matmul); RX 6700 / 6600 (`gfx1031`, `gfx1032`) are included but untested.
 
 Compared with an NVIDIA GPU:
 
