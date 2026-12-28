@@ -56,14 +56,45 @@ def _int_mm_ok(device: torch.device) -> bool:
     return _INT_MM_OK[idx]
 
 
+GFX1030_LINEAR = "rocblas"
+
+
+def _gfx1030_linear(device: torch.device) -> str:
+    mode = os.environ.get("KUKKIRI_GFX1030_LINEAR")
+    if mode == "auto":
+        return "auto"
+    if mode not in (None, GFX1030_LINEAR):
+        raise ValueError(f"This branch supports KUKKIRI_GFX1030_LINEAR=auto or {GFX1030_LINEAR}")
+    if not _gfx103x(device) or torch.cuda.get_device_properties(device).gcnArchName.partition(":")[0] != "gfx1030":
+        if mode is not None:
+            raise ValueError("The experimental linear backend requires gfx1030")
+        return "auto"
+    if sys.platform != "win32":
+        if mode is None:
+            return "auto"
+        raise ValueError("Direct rocBLAS requires Windows")
+    if os.environ.get("ROCBLAS_USE_HIPBLASLT") != "0":
+        raise ValueError("Set ROCBLAS_USE_HIPBLASLT=0 before starting Python for direct rocBLAS")
+    logger.info("kiyo-ltx: experimental gfx1030 linear backend %s", GFX1030_LINEAR)
+    return GFX1030_LINEAR
+
+
+def _dequant_linear(rows, w):
+    return torch.nn.functional.linear(rows.to(w.dtype), w).to(rows.dtype)
+
+
 class Int8Linear(torch.nn.Module):
 
     ROWS = 16384
 
-    def __init__(self, in_features: int, out_features: int, bias: bool, fp32_fallback: bool = False) -> None:
+    def __init__(self, in_features: int, out_features: int, bias: bool, fp32_fallback: bool = False,
+                 backend: str = "auto") -> None:
         super().__init__()
         self.in_features, self.out_features = in_features, out_features
         self.fp32_fallback = fp32_fallback
+        if backend not in ("auto", GFX1030_LINEAR):
+            raise ValueError(f"Unsupported linear backend on this branch: {backend}")
+        self.backend = backend
         self.register_buffer("weight", torch.empty(out_features, in_features, dtype=torch.int8))
         self.register_buffer("weight_scale", torch.empty(out_features, dtype=torch.float32))
         self.bias = torch.nn.Parameter(torch.empty(out_features, dtype=torch.bfloat16), False) if bias else None
@@ -80,18 +111,23 @@ class Int8Linear(torch.nn.Module):
             y = torch._weight_int8pack_mm(rows, self.weight, self.weight_scale.to(rows.dtype))
         elif rows.shape[0] <= 16:
             y = rows.float() @ (self.weight.float() * self.weight_scale[:, None]).t()
-        elif _int_mm_ok(rows.device):
+        elif self.backend == GFX1030_LINEAR or _int_mm_ok(rows.device):
             s = rows.abs().amax(-1, keepdim=True).float().clamp_min(1e-8) / 127.0
             q = (rows.float() / s).round().clamp(-127, 127).to(torch.int8)
-            y = torch._int_mm(q, self.weight.t()).float() * s * self.weight_scale
+            if self.backend == GFX1030_LINEAR:
+                from kukkiri import _rocblas
+
+                y = _rocblas.int_mm(q.contiguous(), self.weight).float() * s * self.weight_scale
+            else:
+                y = torch._int_mm(q, self.weight.t()).float() * s * self.weight_scale
         else:
             # The int8 conversion already gives us a private buffer (up to 128 MiB).
             w = self.weight.to(rows.dtype)
             w.mul_(self.weight_scale.to(rows.dtype)[:, None])
             if self.fp32_fallback and rows.dtype == torch.bfloat16:
-                # Keep BF16 rounding on both sides of the faster FP32 GEMM.
+                # Retain the BF16 rounding before GEMM and before LoRA and bias.
                 w = w.float()
-                y = torch.nn.functional.linear(rows.float(), w).to(rows.dtype)
+                y = _dequant_linear(rows, w)
             else:
                 y = torch.nn.functional.linear(rows, w)
             del w
@@ -534,6 +570,7 @@ def _load_transformer(path: Path, device: torch.device, keep: int | None = None,
     if device.type == "mps" and not hasattr(torch, "_weight_int8pack_mm"):
         _dequantize(state)
     fp32_fallback = _gfx103x(device)
+    backend = _gfx1030_linear(device)
     for name, mod in list(model.named_modules()):
         if isinstance(mod, torch.nn.Linear) and f"{name}.weight_scale" in state:
             parent, _, child = name.rpartition(".")
@@ -541,7 +578,8 @@ def _load_transformer(path: Path, device: torch.device, keep: int | None = None,
                 if f"{name}.weight_block_scale" in state:
                     q = NvFp4Linear(mod.in_features, mod.out_features, mod.bias is not None)
                 else:
-                    q = Int8Linear(mod.in_features, mod.out_features, mod.bias is not None, fp32_fallback=fp32_fallback)
+                    q = Int8Linear(mod.in_features, mod.out_features, mod.bias is not None,
+                                   fp32_fallback=fp32_fallback, backend=backend)
             setattr(model.get_submodule(parent), child, q)
     model.load_state_dict(state, strict=True, assign=True)
     for name, (a, b) in unmerged.items():
