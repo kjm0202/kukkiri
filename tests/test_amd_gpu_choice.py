@@ -116,7 +116,7 @@ def test_the_listing_is_read_past_other_output_and_a_broken_one_changes_nothing(
 
 def test_the_listing_runs_in_this_python_and_says_nothing_without_rocm():
     out = subprocess.run([sys.executable, "-c", device.GPU_LIST_CODE], capture_output=True, text=True,
-                         env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}).stdout
+                         env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "-1"}).stdout
     assert out.strip().splitlines()[-1] == "KUKKIRI_GPUS=[]"
 
 

@@ -27,19 +27,32 @@ LEAD_STRENGTH = 0.85
 _INT_MM_OK: dict[int, bool] = {}
 
 
+def _gfx103x(device: torch.device) -> bool:
+    if device.type != "cuda" or not rocm():
+        return False
+    arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", None) or ""
+    return arch.partition(":")[0] in ("gfx1030", "gfx1031", "gfx1032")
+
+
 def _int_mm_ok(device: torch.device) -> bool:
     if device.type != "cuda" or not rocm():
         return True
-    idx = device.index or 0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
     if idx not in _INT_MM_OK:
-        try:
-            a = torch.zeros((32, 32), device=device, dtype=torch.int8)
-            torch._int_mm(a, a)
-            torch.cuda.synchronize(device)
-            _INT_MM_OK[idx] = True
-        except RuntimeError:
+        ok = False
+        if callable(getattr(torch, "_int_mm", None)):
+            # Match the transposed weight layout and check the result on the host.
+            a = torch.zeros((32, 64), device=device, dtype=torch.int8)
+            a[:, 0] = -1
+            try:
+                ok = bool(torch._int_mm(a, a.t()).cpu().eq(1).all())
+            except torch.OutOfMemoryError:
+                raise
+            except RuntimeError:
+                pass
+        if not ok:
             logger.info("kiyo-ltx: torch._int_mm unavailable on this GPU, using dequantized linear fallback")
-            _INT_MM_OK[idx] = False
+        _INT_MM_OK[idx] = ok
     return _INT_MM_OK[idx]
 
 
@@ -47,9 +60,10 @@ class Int8Linear(torch.nn.Module):
 
     ROWS = 16384
 
-    def __init__(self, in_features: int, out_features: int, bias: bool) -> None:
+    def __init__(self, in_features: int, out_features: int, bias: bool, fp32_fallback: bool = False) -> None:
         super().__init__()
         self.in_features, self.out_features = in_features, out_features
+        self.fp32_fallback = fp32_fallback
         self.register_buffer("weight", torch.empty(out_features, in_features, dtype=torch.int8))
         self.register_buffer("weight_scale", torch.empty(out_features, dtype=torch.float32))
         self.bias = torch.nn.Parameter(torch.empty(out_features, dtype=torch.bfloat16), False) if bias else None
@@ -71,8 +85,16 @@ class Int8Linear(torch.nn.Module):
             q = (rows.float() / s).round().clamp(-127, 127).to(torch.int8)
             y = torch._int_mm(q, self.weight.t()).float() * s * self.weight_scale
         else:
-            w = self.weight.to(rows.dtype) * self.weight_scale.to(rows.dtype)[:, None]
-            y = torch.nn.functional.linear(rows, w)
+            # The int8 conversion already gives us a private buffer (up to 128 MiB).
+            w = self.weight.to(rows.dtype)
+            w.mul_(self.weight_scale.to(rows.dtype)[:, None])
+            if self.fp32_fallback and rows.dtype == torch.bfloat16:
+                # Keep BF16 rounding on both sides of the faster FP32 GEMM.
+                w = w.float()
+                y = torch.nn.functional.linear(rows.float(), w).to(rows.dtype)
+            else:
+                y = torch.nn.functional.linear(rows, w)
+            del w
         if self.lora_a is not None:
             y = y.float() + (rows.to(self.lora_a.dtype) @ self.lora_a.t() @ self.lora_b.t()).float() * self.lora_scale
         y = y.to(x.dtype)
@@ -511,12 +533,15 @@ def _load_transformer(path: Path, device: torch.device, keep: int | None = None,
         logger.info("kiyo-ltx: 4-bit weights (NVFP4)")
     if device.type == "mps" and not hasattr(torch, "_weight_int8pack_mm"):
         _dequantize(state)
+    fp32_fallback = _gfx103x(device)
     for name, mod in list(model.named_modules()):
         if isinstance(mod, torch.nn.Linear) and f"{name}.weight_scale" in state:
             parent, _, child = name.rpartition(".")
             with torch.device("meta"):
-                layer = NvFp4Linear if f"{name}.weight_block_scale" in state else Int8Linear
-                q = layer(mod.in_features, mod.out_features, mod.bias is not None)
+                if f"{name}.weight_block_scale" in state:
+                    q = NvFp4Linear(mod.in_features, mod.out_features, mod.bias is not None)
+                else:
+                    q = Int8Linear(mod.in_features, mod.out_features, mod.bias is not None, fp32_fallback=fp32_fallback)
             setattr(model.get_submodule(parent), child, q)
     model.load_state_dict(state, strict=True, assign=True)
     for name, (a, b) in unmerged.items():
@@ -610,12 +635,16 @@ def _needs_sliced_attention(device: torch.device, dtype: torch.dtype) -> bool:
     return False
 
 
-def _sliced_attention(module: torch.nn.Module) -> None:
+def _sliced_attention(module: torch.nn.Module, *, by_heads: bool = False) -> None:
 
     def sliced(fn):
         def call(q, k, v, heads):
             if q.shape[1] <= ATTENTION_SLICE:
                 return fn(q, k, v, heads)
+            # Group heads only when the score matrix fits the same budget as a query slice.
+            if by_heads and heads % 2 == 0 and q.shape[1] * 2 <= heads * ATTENTION_SLICE:
+                groups = zip(*(x.chunk(heads // 2, dim=-1) for x in (q, k, v)))
+                return torch.cat([fn(qi, ki, vi, 2) for qi, ki, vi in groups], dim=-1)
             return torch.cat([fn(part, k, v, heads) for part in q.split(ATTENTION_SLICE, dim=1)], dim=1)
 
         return call
@@ -740,7 +769,7 @@ class LtxRestorer:
             _fp16_attention(self.model)
             _fp16_vae(self.encoder, self.decoder)
         elif self.device.type == "cuda" and _needs_sliced_attention(self.device, self.dtype):
-            _sliced_attention(self.model)
+            _sliced_attention(self.model, by_heads=_gfx103x(self.device))
             logger.info("kiyo-ltx: no memory-efficient attention on this GPU, computing it in slices (slower)")
         if not older and os.environ.get("KUKKIRI_LTX_KITCHEN", "1") != "0" and _kitchen_attention(self.model):
             logger.info("kiyo-ltx: self-attention on comfy-kitchen's int8 kernel")
@@ -765,8 +794,12 @@ class LtxRestorer:
             torch.cuda.empty_cache()
 
     def warm(self, n_frames: int) -> None:
-        if self.device.type == "mps":
+        # Eager gfx103x can initialize on the first real clip, saving two full dummy restores.
+        if self.device.type == "mps" or (not self.compiled and _gfx103x(self.device)):
             return
+        from kukkiri import health
+
+        health.set_progress("warming LTX up (the first run compiles)" if self.compiled else "warming LTX up")
         self._warming = True
         try:
             self._warm_clips(n_frames)

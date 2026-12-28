@@ -132,13 +132,15 @@ def _setup_line(model: str, args=None) -> str:
              f"torch {torch.__version__}"]
     parts.append(_package_versions())
     if pick() is Device.CUDA:
+        amd = rocm()
         for i in range(torch.cuda.device_count()):
             p = torch.cuda.get_device_properties(i)
-            parts.append(f"GPU {i} {p.name} {p.total_memory / 2**30:.1f} GB (sm{p.major}{p.minor})")
-        driver = None if rocm() else _nvidia_driver()
+            arch = getattr(p, "gcnArchName", None) if amd else f"sm{p.major}{p.minor}"
+            parts.append(f"GPU {i} {p.name} {p.total_memory / 2**30:.1f} GB" + (f" ({arch})" if arch else ""))
+        driver = None if amd else _nvidia_driver()
         if driver:
             parts.append(f"driver {driver}")
-        if rocm():
+        if amd:
             parts.append(f"ROCm {torch.version.hip}")
     ram = _ram_gb()
     if ram:

@@ -22,6 +22,9 @@ normally censored.
   or an Apple Silicon Mac ([experimental](#mac-apple-silicon-experimental))
 - With pip: Python 3.10+ and `ffmpeg` on the `PATH` (the Windows app includes both)
 
+For Radeon RX 6000 cards, the ROCm packages in this source tree target `gfx1030`, `gfx1031` and `gfx1032`.
+Only the RX 6800 XT has been tested, on [Windows](docs/windows.md#amd-gpus-alpha). [Linux](docs/linux.md) is untested on these cards.
+
 ## Install
 
 ### Windows

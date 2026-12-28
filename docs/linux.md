@@ -10,6 +10,9 @@
   450 MB for kiyo-v4, about 17 GB for kiyo-ltx) and room for the restored videos
 - For kiyo-ltx: a C compiler and Python's headers make it faster (`sudo apt install build-essential python3-dev`)
 
+The [AMD package list](../packaging/linux-rocm/requirements-torch.txt) also includes wheels for Radeon RX 6000
+cards with `gfx1030`, `gfx1031` or `gfx1032`. These cards are untested on Linux.
+
 ## Install
 
 ```

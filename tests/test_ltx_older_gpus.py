@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from kukkiri.ltx import _fp16_attention, _fp32_norms
@@ -35,13 +36,19 @@ def test_fp16_attention_matches_and_keeps_the_dtype():
     assert got.dtype == torch.bfloat16 and (got.float() - want.float()).abs().max() < 0.05
 
 
-def test_attention_in_slices_is_the_same(monkeypatch):
+@pytest.mark.parametrize("by_heads, length, sizes", [
+    (False, 32, [(16, 4)] * 2),
+    (True, 32, [(32, 2)] * 2),
+    (True, 50, [(16, 4)] * 3 + [(2, 4)]),
+    (True, 16, [(16, 4)]),
+])
+def test_attention_in_slices_is_the_same(monkeypatch, by_heads, length, sizes):
     from kukkiri import ltx
 
-    sizes = []
+    calls = []
 
     def attention(q, k, v, heads):
-        sizes.append(q.shape[1])
+        calls.append((q.shape[1], heads))
         b, _, hd = q.shape
         q, k, v = (x.view(b, -1, heads, hd // heads).transpose(1, 2) for x in (q, k, v))
         return torch.nn.functional.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, -1, hd)
@@ -49,10 +56,10 @@ def test_attention_in_slices_is_the_same(monkeypatch):
     holder = torch.nn.Module()
     holder.attention_function = attention
     torch.manual_seed(0)
-    q, k, v = torch.randn(2, 50, 16), torch.randn(2, 70, 16), torch.randn(2, 70, 16)
+    q, k, v = torch.randn(2, length, 16), torch.randn(2, 70, 16), torch.randn(2, 70, 16)
     want = attention(q, k, v, 4)
-    sizes.clear()
+    calls.clear()
     monkeypatch.setattr(ltx, "ATTENTION_SLICE", 16)
-    ltx._sliced_attention(holder)
+    ltx._sliced_attention(holder, by_heads=by_heads)
     assert torch.allclose(holder.attention_function(q, k, v, 4), want, atol=1e-5)
-    assert sizes == [16, 16, 16, 2]
+    assert calls == sizes

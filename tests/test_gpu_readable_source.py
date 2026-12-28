@@ -4,8 +4,14 @@ from pathlib import Path
 
 import pytest
 
-from kukkiri import video_io_gpu
+from kukkiri import device, video_io_gpu
 from kukkiri.video_io_gpu import gpu_readable_source, repair_source
+
+
+@pytest.fixture
+def nvdec(monkeypatch):
+    # ROCm uses the software reader, which can open these sources directly.
+    monkeypatch.setattr(device, "rocm", lambda: False)
 
 
 def _format(path: Path) -> str:
@@ -50,7 +56,7 @@ def test_mp4_is_read_as_is(tmp_path):
 
 
 @pytest.mark.parametrize("pix_fmt", ["yuv420p10le", "yuv422p", "yuv444p"])
-def test_h264_beyond_8bit_420_is_reencoded(tmp_path, pix_fmt):
+def test_h264_beyond_8bit_420_is_reencoded(tmp_path, pix_fmt, nvdec):
     out = gpu_readable_source(_clip(tmp_path / "in.mp4", pix_fmt), tmp_path)
     pix = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0",
@@ -70,7 +76,7 @@ def test_10bit_hevc_is_read_as_is(tmp_path):
     assert gpu_readable_source(src, tmp_path) == src
 
 
-def test_h264_mkv_is_remuxed_to_mp4(tmp_path):
+def test_h264_mkv_is_remuxed_to_mp4(tmp_path, nvdec):
     out = gpu_readable_source(_clip(tmp_path / "in.mkv"), tmp_path)
     assert out.name == "source_readable.mp4" and "mp4" in _format(out).split(",")
 
@@ -124,16 +130,12 @@ def test_field_coding_is_only_checked_for_h264(tmp_path, monkeypatch):
 
 
 def test_rocm_reads_any_container_as_is(tmp_path, monkeypatch):
-    from kukkiri import device
-
     monkeypatch.setattr(device, "rocm", lambda: True)
     src = _clip(tmp_path / "in.mkv")
     assert gpu_readable_source(src, tmp_path) == src
 
 
 def test_rocm_still_converts_field_coded_h264(tmp_path, monkeypatch):
-    from kukkiri import device
-
     monkeypatch.setattr(device, "rocm", lambda: True)
     monkeypatch.setattr(video_io_gpu, "_field_coded", lambda video: True)
     assert gpu_readable_source(_clip(tmp_path / "in.mkv"), tmp_path).name == "source_readable.mp4"
@@ -158,7 +160,7 @@ def _frames(path: Path, *options) -> int:
     return len(out) // (64 * 64)
 
 
-def test_a_cut_made_without_re_encoding_is_converted_first(tmp_path, caplog):
+def test_a_cut_made_without_re_encoding_is_converted_first(tmp_path, caplog, nvdec):
     cut = _cut(tmp_path, "2.5")
     assert video_io_gpu._unshown_lead(cut) == 15 and video_io_gpu._unshown_lead(tmp_path / "long.mp4") == 0
     shown = _frames(cut)
@@ -171,7 +173,7 @@ def test_a_cut_made_without_re_encoding_is_converted_first(tmp_path, caplog):
     assert gpu_readable_source(tmp_path / "long.mp4", tmp_path) == tmp_path / "long.mp4"
 
 
-def test_a_single_unshown_frame_is_read_as_is(tmp_path, monkeypatch):
+def test_a_single_unshown_frame_is_read_as_is(tmp_path, monkeypatch, nvdec):
     src = _clip(tmp_path / "in.mp4")
     monkeypatch.setattr(video_io_gpu, "_unshown_lead", lambda video: 1)
     assert gpu_readable_source(src, tmp_path) == src

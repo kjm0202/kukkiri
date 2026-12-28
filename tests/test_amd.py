@@ -77,6 +77,7 @@ def test_the_pin_budget_is_unchanged_elsewhere(monkeypatch, rocm):
     assert ltx._pin_budget() > 1 << 40
     monkeypatch.setattr(ltx.os, "name", "nt")
     monkeypatch.delenv("KUKKIRI_ROCM")
+    monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(ltx, "_PIN", [])
     assert ltx._pin_budget() > 1 << 40
 
@@ -141,6 +142,18 @@ def test_other_errors_are_not_retried(monkeypatch):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("gfx103x, compiled, expected", [(True, False, []), (True, True, [96]), (False, False, [96])])
+def test_only_eager_gfx103x_skips_cuda_warmup(monkeypatch, gfx103x, compiled, expected):
+    monkeypatch.setattr(ltx, "_gfx103x", lambda d: gfx103x)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    restorer = ltx.LtxRestorer.__new__(ltx.LtxRestorer)
+    restorer.device, restorer.compiled = torch.device("cuda"), compiled
+    calls = []
+    restorer._warm_clips = calls.append
+    restorer.warm(96)
+    assert calls == expected and not getattr(restorer, "_warming", False)
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
 @pytest.mark.parametrize("start, end, stride", [(0, None, 1), (7, 23, 1), (7, None, 1), (6, 25, 2), (5, 25, 2)])
 def test_the_ffmpeg_reader_reads_a_range_of_frames(tmp_path, start, end, stride):
@@ -181,7 +194,21 @@ def test_the_apps_amd_meter_reads_the_largest_card(tmp_path):
     assert m.text() == "GPU 37%   VRAM 4.3/17 GB"
 
 
-def test_int_mm_ok_noop_on_cuda_and_caches_rocm_failure(monkeypatch):
+@pytest.mark.parametrize("arch, enabled", [
+    ("gfx1030", True), ("gfx1031:xnack-", True), ("gfx1032", True), ("gfx1036", False), ("gfx1100", False), (None, False)])
+def test_gfx103x_uses_the_selected_discrete_architecture(monkeypatch, rocm, arch, enabled):
+    from types import SimpleNamespace
+
+    gpu = torch.device("cuda", 1)
+    props = {gpu: SimpleNamespace(gcnArchName=arch)}
+    monkeypatch.setattr(torch.cuda, "get_device_properties", props.__getitem__)
+    assert ltx._gfx103x(gpu) is enabled
+    assert not ltx._gfx103x(torch.device("cpu"))
+    monkeypatch.setattr(ltx, "rocm", lambda: False)
+    assert not ltx._gfx103x(gpu)
+
+
+def test_int_mm_probe_checks_the_result_and_caches_per_device(monkeypatch):
     monkeypatch.setattr(ltx, "_INT_MM_OK", {})
     monkeypatch.setattr(ltx, "rocm", lambda: False)
     assert ltx._int_mm_ok(torch.device("cpu")) is True
@@ -190,23 +217,43 @@ def test_int_mm_ok_noop_on_cuda_and_caches_rocm_failure(monkeypatch):
     monkeypatch.setattr(ltx, "rocm", lambda: True)
     calls = []
 
-    def boom(_a, _b):
+    def boom(a, b):
+        assert a.is_contiguous() and not b.is_contiguous()
         calls.append(1)
         raise RuntimeError("HIPBLAS_STATUS_INVALID_VALUE")
 
-    monkeypatch.setattr(torch, "zeros", lambda shape, device=None, dtype=None: None)
+    zeros = torch.zeros
+    monkeypatch.setattr(torch, "zeros", lambda shape, device, dtype: zeros(shape, dtype=dtype))
     monkeypatch.setattr(torch, "_int_mm", boom)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda _d=None: None)
     assert ltx._int_mm_ok(torch.device("cuda", 0)) is False
     assert ltx._int_mm_ok(torch.device("cuda", 0)) is False
     assert len(calls) == 1
 
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch, "_int_mm", lambda a, b: a.int() @ b.int())
+    assert ltx._int_mm_ok(torch.device("cuda")) is True
+    assert ltx._int_mm_ok(torch.device("cuda", 0)) is False
+    monkeypatch.setattr(torch, "_int_mm", lambda a, b: zeros((a.size(0), b.size(1)), dtype=torch.int32))
+    assert ltx._int_mm_ok(torch.device("cuda", 2)) is False
+
+    def oom(a, b):
+        raise torch.OutOfMemoryError("out of memory")
+
+    monkeypatch.setattr(torch, "_int_mm", oom)
+    with pytest.raises(torch.OutOfMemoryError):
+        ltx._int_mm_ok(torch.device("cuda", 3))
+    assert 3 not in ltx._INT_MM_OK
+    monkeypatch.delattr(torch, "_int_mm")
+    assert ltx._int_mm_ok(torch.device("cuda", 3)) is False
+
 
 @pytest.mark.parametrize("with_bias", [False, True])
 @pytest.mark.parametrize("with_lora", [False, True])
-def test_int8_linear_dequant_fallback_matches_fp32(monkeypatch, with_bias, with_lora):
+@pytest.mark.parametrize("fp32_fallback", [False, True])
+def test_int8_linear_dequant_fallback_matches_fp32(monkeypatch, with_bias, with_lora, fp32_fallback):
     monkeypatch.setattr(ltx, "_int_mm_ok", lambda _dev: False)
-    layer = ltx.Int8Linear(16, 24, bias=with_bias)
+    torch.manual_seed(42)
+    layer = ltx.Int8Linear(16, 24, bias=with_bias, fp32_fallback=fp32_fallback)
     layer.weight.copy_(torch.randint(-100, 100, (24, 16), dtype=torch.int8))
     layer.weight_scale.copy_(torch.rand(24, dtype=torch.float32) * 0.02 + 0.001)
     if with_bias:
@@ -216,7 +263,20 @@ def test_int8_linear_dequant_fallback_matches_fp32(monkeypatch, with_bias, with_
         layer.register_buffer("lora_b", torch.randn(24, 4, dtype=torch.bfloat16) * 0.05)
         layer.lora_scale = 0.75
     x = torch.randn(32, 16, dtype=torch.bfloat16)
+    linear = torch.nn.functional.linear
+    operands = []
+
+    def record(rows, w):
+        operands.append((rows.dtype, w))
+        return linear(rows, w)
+
+    monkeypatch.setattr(torch.nn.functional, "linear", record)
     actual = layer(x)
+    dtype = torch.float32 if fp32_fallback else x.dtype
+    (input_dtype, weight), = operands
+    assert input_dtype == weight.dtype == dtype and layer.weight.dtype == torch.int8
+    rounded = layer.weight.bfloat16() * layer.weight_scale.bfloat16()[:, None]
+    assert torch.equal(weight, rounded.to(dtype))
     expected = x.float() @ (layer.weight.float() * layer.weight_scale[:, None]).t()
     if with_lora:
         expected = expected + (x.float() @ layer.lora_a.float().t() @ layer.lora_b.float().t()) * layer.lora_scale

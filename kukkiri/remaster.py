@@ -1232,7 +1232,7 @@ def _restore_once(
             staged.release_gpu()
             if progress:
                 progress(ProgressEvent(STAGED_SPANS["ltx"][0], "preparing", 0, n_frames))
-            health.set_progress("loading LTX and warming it up (the first run compiles)")
+            health.set_progress("loading LTX")
             ltx = restorer.make_ltx()
             ltx.warm(CLIP)
             t_pass[0] = time.time()
@@ -1267,7 +1267,6 @@ def _restore_once(
             health.set_progress("loading kiyo's GPU engines (the first run builds them)")
             restorer.warm(CANVAS_SIZE)
             if getattr(restorer, "ltx", None) is not None:
-                health.set_progress("warming LTX up (the first run compiles)")
                 restorer.ltx.warm(CLIP)
             source = JobSource(len(frames), maxsize=256)
             producer = threading.Thread(

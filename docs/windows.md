@@ -207,9 +207,15 @@ have both, and updates itself from the AMD downloads. It needs Windows 11 and AM
 (Windows 10 is untested); nothing else needs installing.
 
 The RX 7600 and the Radeon graphics of other recent Ryzen processors (890M / 880M, 860M / 840M, 780M / 760M) are
-included but untested. Built-in graphics are much slower than a graphics card: use kiyo-v4 there. RX 6800 / 6900
-(`gfx1030`) has been tested with both kiyo-v4 and kiyo-ltx-v1.2 (where `hipBLASLt` / `torch._int_mm` is absent,
-kiyo-ltx falls back to dequantized linear matmul); RX 6700 / 6600 (`gfx1031`, `gfx1032`) are included but untested.
+included but untested. Built-in graphics are much slower than a graphics card: use kiyo-v4 there.
+
+For Radeon RX 6000 cards, the [AMD build script](../packaging/windows/rocm-stack.ps1) includes wheels for
+`gfx1030`, `gfx1031` and `gfx1032`. Only the RX 6800 XT (`gfx1030`) has been tested on Windows with both kiyo-v4
+and kiyo-ltx-v1.2. Other cards with these architectures, including the RX 6900 XT, RX 6700 XT and RX 6600,
+are untested. On these GPUs, kiyo-ltx skips the two warm-up clips when running without compilation.
+If `torch._int_mm` is unavailable, it keeps the stored weights in int8 and uses FP32 for the matrix
+multiplications. The restored pixels can differ slightly from the BF16 fallback.
+Upgrading from a build without these wheels requires a full AMD installer that includes them.
 
 Compared with an NVIDIA GPU:
 
