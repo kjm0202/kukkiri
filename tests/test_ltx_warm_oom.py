@@ -25,6 +25,7 @@ def test_other_errors_reload_uncompiled_with_the_same_settings(monkeypatch, vers
     r = ltx.LtxRestorer.__new__(ltx.LtxRestorer)
     r.compiled, r.weights_dir, r.device, r.resident_blocks = True, "w", torch.device("cpu"), 0
     r.strength, r.adapter, r.map_blocks, r.version, r.low_memory = 0.7, "a", True, version, True
+    r.full_frame = True
     calls, inits = [], []
 
     def warm_clips(n):
@@ -41,5 +42,5 @@ def test_other_errors_reload_uncompiled_with_the_same_settings(monkeypatch, vers
     r.warm(8)
     assert calls == [8, 8]
     assert inits == [(("w", "cpu"), {"compile": False, "resident_blocks": 0, "strength": 0.7, "adapter": "a",
-                                     "map_blocks": True, "version": version, "low_memory": True})]
+                                     "map_blocks": True, "version": version, "low_memory": True, "full_frame": True})]
 

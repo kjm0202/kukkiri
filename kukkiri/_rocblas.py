@@ -74,3 +74,16 @@ def int_mm(a: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if key not in _LOCAL.handles:
             _LOCAL.handles[key] = _Gemm(stream)
         return _LOCAL.handles[key](a, weight)
+
+
+def available(device: torch.device) -> bool:
+    """Check both signed arithmetic and the transposed layout before loading LTX."""
+    a = (torch.arange(32 * 64).reshape(32, 64) % 251 - 125).to(torch.int8)
+    w = (torch.arange(48 * 64).reshape(48, 64) % 241 - 120).to(torch.int8)
+    try:
+        product = int_mm(a.to(device), w.to(device))
+        return torch.equal(product.cpu(), a.int() @ w.int().t())
+    except torch.OutOfMemoryError:
+        raise
+    except (AttributeError, OSError, RuntimeError):
+        return False

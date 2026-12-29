@@ -372,7 +372,7 @@ def _load_full_frame(weights_dir: Path, cfg: RemasterConfig, info: dict):
 
     blocks = _ltx_resident_blocks()
     return LtxRestorer(weights_dir, compile=False, resident_blocks=blocks, low_memory=_full_frame_low_memory(info, cfg, blocks),
-                       **_ltx_strength(weights_dir, cfg))
+                       full_frame=True, **_ltx_strength(weights_dir, cfg))
 
 
 _MODEL_CACHE: dict = {}

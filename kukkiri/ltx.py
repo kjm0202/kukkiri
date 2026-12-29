@@ -57,26 +57,31 @@ def _int_mm_ok(device: torch.device) -> bool:
 
 
 GFX1030_LINEAR = "rocblas"
+TORCHOPS = "torchops"
 
 
-def _gfx1030_linear(device: torch.device) -> str:
-    mode = os.environ.get("KUKKIRI_GFX1030_LINEAR")
+def _gfx1030_linear(device: torch.device, *, torchops_supported: bool = True) -> str:
+    mode = os.environ.get("KUKKIRI_GFX1030_LINEAR", "auto")
     if mode == "auto":
         return "auto"
-    if mode not in (None, GFX1030_LINEAR):
-        raise ValueError(f"This branch supports KUKKIRI_GFX1030_LINEAR=auto or {GFX1030_LINEAR}")
-    if not _gfx103x(device) or torch.cuda.get_device_properties(device).gcnArchName.partition(":")[0] != "gfx1030":
-        if mode is not None:
-            raise ValueError("The experimental linear backend requires gfx1030")
+    if mode not in (GFX1030_LINEAR, TORCHOPS):
+        raise ValueError("KUKKIRI_GFX1030_LINEAR must be auto, rocblas or torchops")
+    if (sys.platform != "win32" or not _gfx103x(device)
+            or torch.cuda.get_device_properties(device).gcnArchName.partition(":")[0] != "gfx1030"):
         return "auto"
-    if sys.platform != "win32":
-        if mode is None:
-            return "auto"
-        raise ValueError("Direct rocBLAS requires Windows")
+    if mode == TORCHOPS and not torchops_supported:
+        logger.info("kiyo-ltx: torchops unavailable for these model settings, using auto")
+        return "auto"
     if os.environ.get("ROCBLAS_USE_HIPBLASLT") != "0":
-        raise ValueError("Set ROCBLAS_USE_HIPBLASLT=0 before starting Python for direct rocBLAS")
-    logger.info("kiyo-ltx: experimental gfx1030 linear backend %s", GFX1030_LINEAR)
-    return GFX1030_LINEAR
+        logger.warning("kiyo-ltx: set ROCBLAS_USE_HIPBLASLT=0 before starting Python for direct rocBLAS, using auto")
+        return "auto"
+    from kukkiri import _rocblas
+
+    if not _rocblas.available(device):
+        logger.warning("kiyo-ltx: direct rocBLAS INT8 check failed, using auto")
+        return "auto"
+    logger.info("kiyo-ltx: experimental gfx1030 backend %s", mode)
+    return mode
 
 
 def _dequant_linear(rows, w):
@@ -92,8 +97,8 @@ class Int8Linear(torch.nn.Module):
         super().__init__()
         self.in_features, self.out_features = in_features, out_features
         self.fp32_fallback = fp32_fallback
-        if backend not in ("auto", GFX1030_LINEAR):
-            raise ValueError(f"Unsupported linear backend on this branch: {backend}")
+        if backend not in ("auto", GFX1030_LINEAR, TORCHOPS):
+            raise ValueError(f"Unsupported linear backend: {backend}")
         self.backend = backend
         self.register_buffer("weight", torch.empty(out_features, in_features, dtype=torch.int8))
         self.register_buffer("weight_scale", torch.empty(out_features, dtype=torch.float32))
@@ -111,6 +116,11 @@ class Int8Linear(torch.nn.Module):
             y = torch._weight_int8pack_mm(rows, self.weight, self.weight_scale.to(rows.dtype))
         elif rows.shape[0] <= 16:
             y = rows.float() @ (self.weight.float() * self.weight_scale[:, None]).t()
+        elif self.backend == TORCHOPS:
+            from kukkiri import _gfx1030, _rocblas
+
+            q, s = _gfx1030.quantize(self, x, rows)
+            y = _rocblas.int_mm(q.contiguous(), self.weight).float().mul_(s).mul_(self.weight_scale)
         elif self.backend == GFX1030_LINEAR or _int_mm_ok(rows.device):
             s = rows.abs().amax(-1, keepdim=True).float().clamp_min(1e-8) / 127.0
             q = (rows.float() / s).round().clamp(-127, 127).to(torch.int8)
@@ -244,6 +254,17 @@ def _pin_budget() -> int:
         if cap is not None and not env:
             _PIN[0] = min(_PIN[0], cap)
     return _PIN[0]
+
+
+def _torchops_pin_budget() -> int:
+    """Limit temporary buffers without enabling pinning for the entire model."""
+    from kukkiri import limits
+
+    if os.environ.get("KUKKIRI_LOW_RAM") == "1":
+        return 0
+    cap = limits.ram_pin_budget()
+    budget = min(2**30, _pin_budget()) if os.environ.get("KUKKIRI_PIN_GB") else 2**30
+    return min(budget, cap) if cap is not None else budget
 
 
 class _HostPark:
@@ -380,11 +401,13 @@ class _Prefetch:
         return all([(cpu.shape, cpu.dtype) for _, cpu in p] == layout for p in parked)
 
     @classmethod
-    def buffered(cls, parked: list, device: torch.device) -> _Prefetch | None:
+    def buffered(cls, parked: list, device: torch.device, budget: int | None = None) -> _Prefetch | None:
         from kukkiri import health
 
         need = cls.SLOTS * sum(cpu.nbytes for _, cpu in parked[0])
-        if health.pinned["refused"] or health.pinned["bytes"] + need > _pin_budget() or not cls.fits(parked):
+        if budget is None:
+            budget = _pin_budget()
+        if health.pinned["refused"] or health.pinned["bytes"] + need > budget or not cls.fits(parked):
             return None
         try:
             host = [[torch.empty(cpu.shape, dtype=cpu.dtype).pin_memory() for _, cpu in parked[0]] for _ in range(cls.SLOTS)]
@@ -448,7 +471,8 @@ class _Prefetch:
             self.staged.clear()
 
 
-def _stream_blocks(blocks: torch.nn.ModuleList, keep: int, device: torch.device) -> None:
+def _stream_blocks(blocks: torch.nn.ModuleList, keep: int, device: torch.device,
+                   pin_budget: int | None = None) -> None:
     park = _HostPark()
     streamed = []
     for block in list(blocks)[keep:]:
@@ -460,7 +484,7 @@ def _stream_blocks(blocks: torch.nn.ModuleList, keep: int, device: torch.device)
     ahead = None
     if os.environ.get("KUKKIRI_LTX_PREFETCH", "1") != "0" and device.type == "cuda" and streamed:
         if not all(cpu.is_pinned() for _, p in streamed for _, cpu in p):
-            ahead = _Prefetch.buffered([p for _, p in streamed], device)
+            ahead = _Prefetch.buffered([p for _, p in streamed], device, pin_budget)
         elif _Prefetch.fits([p for _, p in streamed]):
             ahead = _Prefetch([p for _, p in streamed], device)
         else:
@@ -485,9 +509,14 @@ def _stream_blocks(blocks: torch.nn.ModuleList, keep: int, device: torch.device)
     torch.cuda.empty_cache()
 
 
-def _merge_adapter(state: dict, adapter: Path, extra: float, device: torch.device, unmerged: dict | None = None) -> None:
+def _merge_adapter(state: dict, adapter: Path, extra: float, device: torch.device, unmerged: dict | None = None,
+                   *, torchops: bool = False) -> None:
     if not Path(adapter).is_file():
         raise RuntimeError(f"the kiyo-ltx adapter is missing ({adapter}); it downloads with the model or --ltx-strength")
+    if torchops:
+        from kukkiri import _gfx1030_load
+
+        buffer = _gfx1030_load.staging_buffer() if _torchops_pin_budget() >= _gfx1030_load.STAGING_BYTES else None
     done = 0
     with open(adapter, "rb") as f:
         table, _, base = _header(f)
@@ -509,7 +538,14 @@ def _merge_adapter(state: dict, adapter: Path, extra: float, device: torch.devic
                 unmerged[name] = (read(a_key, raw=True), read(a_key.replace("lora_A", "lora_B"), raw=True))
                 done += 1
                 continue
-            _merge_pair(state, name, read(a_key.replace("lora_A", "lora_B")) @ read(a_key) * extra, device)
+            delta = read(a_key.replace("lora_A", "lora_B")) @ read(a_key) * extra
+            weight = state[f"{name}.weight"]
+            if torchops and weight.device.type == "cpu" and weight.dtype == torch.int8:
+                # The mapped source is read-only, including when pinning is disabled.
+                _gfx1030_load.merge_pair(state, name, delta, device, buffer)
+            else:
+                _merge_pair(state, name, delta, device)
+            del delta, weight
             done += 1
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -541,7 +577,8 @@ def _dequantize(state: dict) -> None:
 
 
 def _load_transformer(path: Path, device: torch.device, keep: int | None = None,
-                      adapter: tuple[Path, float] | None = None, mapped: bool = False) -> torch.nn.Module:
+                      adapter: tuple[Path, float] | None = None, mapped: bool = False,
+                      backend: str = "auto") -> torch.nn.Module:
     from ltx_core.model.transformer import LTXVideoOnlyModelConfigurator
     from ltx_core.model.transformer.model import X0Model
 
@@ -558,19 +595,20 @@ def _load_transformer(path: Path, device: torch.device, keep: int | None = None,
 
         loaded = load_file(str(path), device=str(device))
     else:
-        loaded = _read_to_device(path, device, on_host, mapped)
+        # torchops maps the source only during loading and still merges the adapter.
+        loaded = _read_to_device(path, device, on_host, mapped or backend == TORCHOPS)
     state = {k.removeprefix(PREFIX): v for k, v in loaded.items()}
     del loaded
     unmerged: dict = {}
     if adapter is not None:
-        _merge_adapter(state, adapter[0], adapter[1], device, unmerged if mapped else None)
+        _merge_adapter(state, adapter[0], adapter[1], device, unmerged if mapped else None,
+                       torchops=backend == TORCHOPS)
     if not mapped and _nvfp4(device):
         _to_nvfp4(state, device)
         logger.info("kiyo-ltx: 4-bit weights (NVFP4)")
     if device.type == "mps" and not hasattr(torch, "_weight_int8pack_mm"):
         _dequantize(state)
     fp32_fallback = _gfx103x(device)
-    backend = _gfx1030_linear(device)
     for name, mod in list(model.named_modules()):
         if isinstance(mod, torch.nn.Linear) and f"{name}.weight_scale" in state:
             parent, _, child = name.rpartition(".")
@@ -676,7 +714,9 @@ def _needs_sliced_attention(device: torch.device, dtype: torch.dtype) -> bool:
 def _sliced_attention(module: torch.nn.Module, *, by_heads: bool = False) -> None:
 
     def sliced(fn):
-        def call(q, k, v, heads):
+        def call(q, k, v, heads, *args, **kwargs):
+            if args or kwargs:
+                return fn(q, k, v, heads, *args, **kwargs)
             if q.shape[1] <= ATTENTION_SLICE:
                 return fn(q, k, v, heads)
             # Group heads only when the score matrix fits the same budget as a query slice.
@@ -766,7 +806,8 @@ class LtxRestorer:
 
     def __init__(self, weights_dir: str | Path, device: str = "cuda", compile: bool = True,
                  resident_blocks: int | None = None, strength: float = 1.0, adapter: Path | None = None,
-                 map_blocks: bool = False, version: str | None = None, low_memory: bool = False) -> None:
+                 map_blocks: bool = False, version: str | None = None, low_memory: bool = False,
+                 full_frame: bool = False) -> None:
         from ltx_core.model.video_vae.memory_efficient_decode import disable_memory_efficient_decode
         from ltx_pipelines.utils.blocks import ImageConditioner, VideoDecoder
 
@@ -780,14 +821,20 @@ class LtxRestorer:
         self.weights_dir, self.compiled, self.resident_blocks = weights_dir, compile, resident_blocks
         self.any_length = False
         self.strength, self.adapter, self.map_blocks, self.version = strength, adapter, map_blocks, version
-        self.low_memory = low_memory
+        self.low_memory, self.full_frame = low_memory, full_frame
         self.device, self.dtype = torch.device(device), torch.bfloat16
         older = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] < 8
         self.vae_dtype = torch.float16 if older else self.dtype
+        standard_adapter = lora_path(weights_dir, version) if extra else None
+        backend = _gfx1030_linear(self.device, torchops_supported=(
+            not (older or compile or low_memory or map_blocks or full_frame) and version == "ltx-v1.2"
+            and strength == 1.0 and adapter in (None, standard_adapter)
+        ))
+        torchops = backend == TORCHOPS
         self.context = load_file(str(prompt))["video_encoding"].to(self.device, self.dtype)
         try:
-            self.model = _load_transformer(tr, self.device, resident_blocks, (adapter or lora_path(weights_dir, version), extra) if extra else None,
-                                           map_blocks)
+            self.model = _load_transformer(tr, self.device, resident_blocks,
+                                           (adapter or standard_adapter, extra) if extra else None, map_blocks, backend)
         except MemoryError as e:
             raise MemoryError("kiyo-ltx ran out of system memory: on this GPU it keeps part of the model in RAM (up to about "
                               "12 GB). Close other programs, or use kiyo-v4") from e
@@ -798,7 +845,8 @@ class LtxRestorer:
             device=self.device, dtype=self.vae_dtype
         )
         self.decoder = disable_memory_efficient_decode(dec.eval())
-        if not older and os.environ.get("KUKKIRI_LTX_KITCHEN", "1") != "0":
+        kitchen = not older and not torchops and os.environ.get("KUKKIRI_LTX_KITCHEN", "1") != "0"
+        if kitchen:
             from kukkiri import vae_conv
 
             if vae_conv.replace(self.encoder, self.decoder):
@@ -808,8 +856,15 @@ class LtxRestorer:
             _fp16_vae(self.encoder, self.decoder)
         elif self.device.type == "cuda" and _needs_sliced_attention(self.device, self.dtype):
             _sliced_attention(self.model, by_heads=_gfx103x(self.device))
-            logger.info("kiyo-ltx: no memory-efficient attention on this GPU, computing it in slices (slower)")
-        if not older and os.environ.get("KUKKIRI_LTX_KITCHEN", "1") != "0" and _kitchen_attention(self.model):
+            if not torchops:
+                logger.info("kiyo-ltx: no memory-efficient attention on this GPU, computing it in slices (slower)")
+        if torchops:
+            from kukkiri import _gfx1030
+
+            _gfx1030.install_attention(self.model)
+            folded = _gfx1030.install_vae(self.encoder, self.decoder)
+            logger.info("kiyo-ltx: gfx1030 torchops, FP32 attention in head pairs, %d folded VAE convolutions", folded)
+        if kitchen and _kitchen_attention(self.model):
             logger.info("kiyo-ltx: self-attention on comfy-kitchen's int8 kernel")
         if compile:
             from ltx_core.model.transformer.compiling import CompilationConfig, compile_transformer
@@ -825,7 +880,8 @@ class LtxRestorer:
                 self.decoder.forward = _any_length(self.decoder.forward, decode)
         self.encode = _any_length(self.encoder, self.encoder._orig_mod) if self.any_length else self.encoder
         if resident_blocks is not None and resident_blocks < len(self.model.velocity_model.transformer_blocks):
-            _stream_blocks(self.model.velocity_model.transformer_blocks, resident_blocks, self.device)
+            _stream_blocks(self.model.velocity_model.transformer_blocks, resident_blocks, self.device,
+                           pin_budget=_torchops_pin_budget() if torchops else None)
         self.encoder_on_gpu = self.decoder_on_gpu = contextlib.nullcontext()
         if low_memory:
             self.encoder_on_gpu, self.decoder_on_gpu = _Parked(self.encoder, self.device), _Parked(self.decoder, self.device)
@@ -860,7 +916,7 @@ class LtxRestorer:
             torch._C._host_emptyCache()
             self.__init__(self.weights_dir, str(self.device), compile=False, resident_blocks=self.resident_blocks,
                           strength=self.strength, adapter=self.adapter, map_blocks=self.map_blocks, version=self.version,
-                          low_memory=self.low_memory)
+                          low_memory=self.low_memory, full_frame=self.full_frame)
             self._warming = True
             self._warm_clips(n_frames)
         if self.device.type == "cuda":

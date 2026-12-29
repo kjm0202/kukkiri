@@ -217,6 +217,27 @@ If `torch._int_mm` is unavailable, it keeps the stored weights in int8 and uses 
 multiplications. The restored pixels can differ slightly from the BF16 fallback.
 Upgrading from a build without these wheels requires a full AMD installer that includes them.
 
+For an RX 6800 XT, this source tree also includes an experimental fast path for `kiyo-ltx-v1.2`.
+In a PowerShell window with the AMD Python environment active, run these commands from the repository root.
+
+```powershell
+$env:ROCBLAS_USE_HIPBLASLT = '0'
+$env:KUKKIRI_LTX_COMPILE = '0'
+$env:KUKKIRI_GFX1030_LINEAR = 'torchops'
+python -m kukkiri restore input.mp4 --model kiyo-ltx-v1.2 -o output.mp4
+```
+
+Set these variables before starting Python. The `torchops` setting uses the rocBLAS library loaded by
+PyTorch for INT8 matrix products. It reuses quantized inputs and uses PyTorch operations for attention
+and mixed-precision VAE convolutions. Restored pixels can change. No custom HIP kernels need to be built.
+The fast path uses the standard adapter at strength 1, without compilation, full-frame restoration,
+low-VRAM VAE parking or on-demand adapter application. Other settings and a failed startup check
+fall back to automatic selection. The temporary host buffers use at most 1 GiB of pinned memory.
+Set `KUKKIRI_PIN_GB=0` to disable pinning.
+
+For a comparison with only the direct INT8 products, set `KUKKIRI_GFX1030_LINEAR=rocblas`.
+Close this PowerShell window and open a new one to restore the defaults.
+
 Compared with an NVIDIA GPU:
 
 - Restoring is slower: video is decoded and encoded on the CPU, and TensorRT is NVIDIA-only.

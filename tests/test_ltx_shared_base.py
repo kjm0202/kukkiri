@@ -58,7 +58,8 @@ def test_the_adapter_share_merged_at_load(monkeypatch, tmp_path, version, streng
         monkeypatch.setattr(sys.modules[name], attr, None, raising=False)
     seen = []
 
-    def load(path, device, keep, adapter, mapped):
+    def load(path, device, keep, adapter, mapped, backend="auto"):
+        assert backend == "auto"
         seen.append((path, adapter))
         raise KeyboardInterrupt
 

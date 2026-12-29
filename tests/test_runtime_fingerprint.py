@@ -35,6 +35,16 @@ def test_the_amd_build_script_is_build_ps1_with_amds_gpu_stack():
         assert shared in nvidia and shared in out
 
 
+def test_rx_6000_device_extras_match_for_torch_and_torchvision():
+    linux = (ROOT / "packaging" / "linux-rocm" / "requirements-torch.txt").read_text()
+    windows = _rocm_build().build_script()
+    for package in ("torch", "torchvision"):
+        marker = package + "["
+        extras = linux.split(marker, 1)[1].split("]", 1)[0]
+        assert {"device-gfx1030", "device-gfx1031", "device-gfx1032"} <= set(extras.split(","))
+        assert f"{marker}{extras}]" in windows
+
+
 def test_the_amd_pins_are_nvidias_with_amds_pytorch():
     lines = [x for x in _rocm_build().constraints().splitlines() if x and not x.startswith("#")]
     pins = dict(x.split("==", 1) for x in lines)
