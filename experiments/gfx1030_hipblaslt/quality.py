@@ -35,9 +35,14 @@ def verify(path, frames):
             raise ValueError(f"{path} unexpected timestamp at frame {i}")
 
 
-def compare(path, reference, frames, skip_top=0):
+def compare(path, reference, frames, skip_top=0, *, region=None, per_frame=None):
     # SSIM passes the original main frame through to PSNR. Count both filters' results.
     crop = f"crop=768:{768-skip_top}:0:{skip_top}"
+    if region is not None:
+        x, y, width, height = region
+        if skip_top or min(x, y) < 0 or min(width, height) < 1 or x + width > 768 or y + height > 768:
+            raise ValueError("Select one rectangle within the original 768px panel")
+        crop = f"crop={width}:{height}:{x}:{y}"
     graph = (f"[1:v:0]trim=end_frame={frames},{crop},split[r1][r2];"
              f"[0:v:0]{crop}[o];[o][r1]ssim=shortest=1[s];[s][r2]psnr=shortest=1,metadata=print:file=-")
     result = subprocess.run([
@@ -54,6 +59,9 @@ def compare(path, reference, frames, skip_top=0):
     ssim, = re.findall(r"SSIM .*?All:([\d.]+)", result.stderr)
     psnr, = re.findall(r"PSNR .*?average:([\d.]+|inf)", result.stderr)
     by_frame = [float(q) for q in re.findall(r"lavfi.ssim.All=([\d.]+)", result.stdout)]
+    if per_frame is not None:
+        db = [float(q) for q in re.findall(r"lavfi.psnr.psnr_avg=([\d.]+|inf)", result.stdout)]
+        per_frame.extend(zip(by_frame, db, strict=True))
     worst = min(range(frames), key=by_frame.__getitem__)
     return dict(file=path.name, reference=reference.name, frames=frames, fps=24, ssim_all=ssim, psnr_db=psnr,
                 worst_frame=worst, worst_ssim=by_frame[worst])
@@ -84,7 +92,7 @@ def main():
 
     verify(SOURCE, 192)
     rows = []
-    for (mode, length, trial), path in sorted(trials.items()):
+    for (_mode, length, _trial), path in sorted(trials.items()):
         verify(path, int(length))
         rows.append(compare(path, SOURCE, int(length), args.skip_top))
     if args.pairs:
