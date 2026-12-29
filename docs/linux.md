@@ -12,6 +12,9 @@
 
 The [AMD package list](../packaging/linux-rocm/requirements-torch.txt) also includes wheels for Radeon RX 6000
 cards with `gfx1030`, `gfx1031` or `gfx1032`. These cards are untested on Linux.
+On `gfx1030`, standard `kiyo-ltx-v1.2` restores default to eager `torchops`, then direct rocBLAS INT8
+and finally FP32 on recoverable failures. Both INT8 paths require a successful check of the rocBLAS
+library already loaded by PyTorch. See [RX 6000 behavior](windows.md#amd-gpus-alpha) for details.
 
 ## Install
 

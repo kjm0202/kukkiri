@@ -1,7 +1,9 @@
-"""Experimental signed INT8 TN matmul for the Windows ROCm 10.2 wheel."""
+"""Experimental signed INT8 TN matmul for the ROCm 10.2 wheels."""
 from __future__ import annotations
 
 import ctypes as c
+import os
+import sys
 import threading
 import weakref
 
@@ -30,14 +32,18 @@ def _bind(lib, name, *types):
 
 class _Gemm:
     def __init__(self, stream):
-        # Reuse the DLL already loaded by PyTorch, avoiding a second HIP runtime.
+        # Resolve symbols only from the runtime PyTorch has already loaded.
         p, i = c.c_void_p, c.c_int
-        get_module = c.WinDLL("kernel32").GetModuleHandleW
-        get_module.argtypes, get_module.restype = [c.c_wchar_p], p
-        module = get_module("rocblas.dll")
-        if not module:
-            raise RuntimeError("PyTorch has not loaded rocblas.dll")
-        self.lib = lib = c.CDLL("rocblas.dll", handle=module)
+        if sys.platform == "linux":
+            lib = c.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
+        else:
+            get_module = c.WinDLL("kernel32").GetModuleHandleW
+            get_module.argtypes, get_module.restype = [c.c_wchar_p], p
+            module = get_module("rocblas.dll")
+            if not module:
+                raise RuntimeError("PyTorch has not loaded rocblas.dll")
+            lib = c.CDLL("rocblas.dll", handle=module)
+        self.lib = lib
         self.gemm = _bind(lib, "rocblas_gemm_ex", p, i, i, i, i, i, p, p, i, i,
                           p, i, i, p, p, i, i, p, i, i, i, i, i, c.c_uint)
         destroy = _bind(lib, "rocblas_destroy_handle", p)

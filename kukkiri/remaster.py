@@ -463,12 +463,24 @@ def _load_models(weights_dir: Path, cfg: RemasterConfig, threshold: float, batch
     return _MODEL_CACHE[key]
 
 
+def _ltx_compile() -> bool:
+    if os.environ.get("KUKKIRI_LTX_COMPILE") == "0" or importlib.util.find_spec("triton") is None:
+        return False
+    if device.rocm() and "KUKKIRI_LTX_COMPILE" not in os.environ:
+        import torch
+
+        from kukkiri.ltx import _gfx_arch
+
+        return _gfx_arch(torch.device("cuda")) != "gfx1030"
+    return True
+
+
 def _build_models(weights_dir: Path, cfg: RemasterConfig, threshold: float, batch: int, big: bool = False):
     from kukkiri.detector import CensorDetector, RFDETRSize
     from kukkiri.restorer import VideoRestorer
     from kukkiri.weights import detector_checkpoint, detector_name, own_restore_detector, restore_detector_dir, restorer_weights
 
-    compile_ok = cfg.ltx and importlib.util.find_spec("triton") is not None and os.environ.get("KUKKIRI_LTX_COMPILE", "1") != "0"
+    compile_ok = cfg.ltx and _ltx_compile()
     if compile_ok:
         from torch._inductor.runtime.cache_dir_utils import default_cache_dir
 

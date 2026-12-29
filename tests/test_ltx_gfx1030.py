@@ -19,32 +19,54 @@ def test_backend_selection(monkeypatch):
     props.gcnArchName = "gfx1030:xnack-"
     monkeypatch.setattr(ltx.sys, "platform", "win32")
     monkeypatch.delenv("ROCBLAS_USE_HIPBLASLT", raising=False)
-    assert ltx._gfx1030_linear(gpu) == "auto"
-    monkeypatch.setenv("KUKKIRI_GFX1030_LINEAR", "torchops")
-    assert ltx._gfx1030_linear(gpu) == "auto"
-    monkeypatch.setenv("ROCBLAS_USE_HIPBLASLT", "0")
     x = torch.zeros((32, 64), dtype=torch.int8)
     with pytest.raises(ValueError):
         _rocblas.int_mm(x, x)
-    monkeypatch.setattr(_rocblas, "available", lambda _: False)
-    assert ltx._gfx1030_linear(gpu) == "auto"
     monkeypatch.setattr(_rocblas, "available", lambda device: device == gpu)
     assert ltx._gfx1030_linear(gpu) == "torchops"
-    assert ltx._gfx1030_linear(gpu, torchops_supported=False) == "auto"
-    props.gcnArchName = "gfx1031"
-    assert ltx._gfx1030_linear(gpu) == "auto"
-    props.gcnArchName = "gfx1030"
+    assert "ROCBLAS_USE_HIPBLASLT" not in ltx.os.environ
+    assert ltx._gfx1030_linear(gpu, torchops_supported=False) == "rocblas"
     monkeypatch.setattr(ltx.sys, "platform", "linux")
-    assert ltx._gfx1030_linear(gpu) == "auto"
-    monkeypatch.setattr(ltx.sys, "platform", "win32")
+    assert ltx._gfx1030_linear(gpu) == "torchops"
     monkeypatch.setenv("KUKKIRI_GFX1030_LINEAR", "rocblas")
     assert ltx._gfx1030_linear(gpu) == "rocblas"
     assert ltx._gfx1030_linear(cpu) == "auto"
-    monkeypatch.setenv("KUKKIRI_GFX1030_LINEAR", "auto")
+    props.gcnArchName = "gfx1031"
     assert ltx._gfx1030_linear(gpu) == "auto"
+    props.gcnArchName = "gfx1030"
+    monkeypatch.setattr(_rocblas, "available", lambda _: False)
+    for mode in ("auto", "rocblas", "torchops"):
+        monkeypatch.setenv("KUKKIRI_GFX1030_LINEAR", mode)
+        assert ltx._gfx1030_linear(gpu) == "fp32"
+    monkeypatch.setenv("KUKKIRI_GFX1030_LINEAR", "fp32")
+    monkeypatch.setattr(_rocblas, "available", lambda _: pytest.fail("unexpected rocBLAS probe"))
+    assert ltx._gfx1030_linear(gpu) == "fp32"
     monkeypatch.setenv("KUKKIRI_GFX1030_LINEAR", "unknown")
     with pytest.raises(ValueError):
         ltx._gfx1030_linear(gpu)
+
+
+def test_default_is_eager_even_with_triton(monkeypatch, tmp_path):
+    from kukkiri import remaster
+
+    monkeypatch.delenv("KUKKIRI_LTX_COMPILE", raising=False)
+    monkeypatch.delenv("KUKKIRI_GFX1030_LINEAR", raising=False)
+    monkeypatch.setattr(remaster.importlib.util, "find_spec", lambda name: True)
+    monkeypatch.setattr(remaster.device, "rocm", lambda: True)
+    monkeypatch.setattr(ltx, "rocm", lambda: True)
+    monkeypatch.setattr(ltx.sys, "platform", "win32")
+    props = SimpleNamespace(gcnArchName="gfx1030:xnack-")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 3))
+    monkeypatch.setattr(_rocblas, "available", lambda _: True)
+    monkeypatch.setattr(ltx.LtxRestorer, "_load_backend", lambda self: None)
+    restorer = ltx.LtxRestorer(tmp_path, version="ltx-v1.2")
+    assert not remaster._ltx_compile() and not restorer.compiled and restorer._backend == "torchops"
+    props.gcnArchName = "gfx1031"
+    assert remaster._ltx_compile()
+    props.gcnArchName = "gfx1030"
+    monkeypatch.setenv("KUKKIRI_LTX_COMPILE", "1")
+    assert remaster._ltx_compile()
 
 
 def test_probe_requires_exact_signed_products_and_propagates_oom(monkeypatch):
@@ -143,3 +165,55 @@ def test_linear_and_small_tail(monkeypatch, backend):
         out[part] += (rows[part].float() @ layer.lora_a.T @ layer.lora_b.T) * layer.lora_scale
     assert torch.equal(got, (out.bfloat16() + layer.bias).reshape(2, 18, 32))
     assert got.dtype == x.dtype and torch.equal(weights, layer.weight)
+
+
+def test_fp32_never_dispatches_int8(monkeypatch):
+    monkeypatch.setattr(ltx, "_int_mm_ok", lambda _: pytest.fail("unexpected INT8 probe"))
+    monkeypatch.setattr(_rocblas, "int_mm", lambda *_: pytest.fail("unexpected rocBLAS call"))
+    layer = ltx.Int8Linear(64, 32, False, backend="fp32")
+    layer.weight.fill_(2)
+    layer.weight_scale.fill_(0.25)
+    x = torch.ones((32, 64), dtype=torch.bfloat16)
+    assert torch.equal(layer(x), torch.full((32, 32), 32, dtype=x.dtype))
+
+
+@pytest.mark.parametrize("fail_at", ["load", "restore", "both"])
+def test_backend_failures_restart_only_the_current_window(monkeypatch, fail_at):
+    r = ltx.LtxRestorer.__new__(ltx.LtxRestorer)
+    r._warming, r._backend = True, "torchops"
+    loads, released, calls = [], [], []
+    first, second, lead = object(), object(), object()
+
+    def load():
+        loads.append(r._backend)
+        if (fail_at == "load" and r._backend != "fp32") or (fail_at == "both" and r._backend == "rocblas"):
+            raise RuntimeError("could not load backend")
+
+    def restore(crops, previous):
+        calls.append((r._backend, crops, previous))
+        if r._backend != "fp32":
+            raise RuntimeError("kernel failed")
+        return crops
+
+    monkeypatch.setattr(r, "_load_backend", load)
+    monkeypatch.setattr(r, "_release_backend", lambda: released.append(True))
+    monkeypatch.setattr(r, "_restore_canvas", restore)
+    r._load_with_fallback()
+    assert r.restore_canvas(first, lead) is first
+    assert r.restore_canvas(second) is second
+    assert loads == ["torchops", "rocblas", "fp32"] and len(released) == 2
+    expected = {"load": [], "restore": ["torchops", "rocblas"], "both": ["torchops"]}[fail_at]
+    assert calls == [(mode, first, lead) for mode in expected + ["fp32"]] + [("fp32", second, None)]
+
+
+@pytest.mark.parametrize("mode, message", [
+    ("torchops", "HIP error: an illegal memory access was encountered"),
+    ("rocblas", "the kiyo-ltx adapter is missing"),
+    ("fp32", "final backend failed"),
+])
+def test_fatal_errors_are_propagated(mode, message):
+    r = ltx.LtxRestorer.__new__(ltx.LtxRestorer)
+    r._backend = mode
+    with pytest.raises(RuntimeError, match=message):
+        r._advance_backend(RuntimeError(message))
+    assert r._backend == mode

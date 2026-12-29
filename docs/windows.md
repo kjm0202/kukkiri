@@ -212,31 +212,24 @@ included but untested. Built-in graphics are much slower than a graphics card: u
 For Radeon RX 6000 cards, the [AMD build script](../packaging/windows/rocm-stack.ps1) includes wheels for
 `gfx1030`, `gfx1031` and `gfx1032`. Only the RX 6800 XT (`gfx1030`) has been tested on Windows with both kiyo-v4
 and kiyo-ltx-v1.2. Other cards with these architectures, including the RX 6900 XT, RX 6700 XT and RX 6600,
-are untested. On these GPUs, kiyo-ltx skips the two warm-up clips when running without compilation.
-If `torch._int_mm` is unavailable, it keeps the stored weights in int8 and uses FP32 for the matrix
-multiplications. The restored pixels can differ slightly from the BF16 fallback.
-Upgrading from a build without these wheels requires a full AMD installer that includes them.
+are untested. Upgrading from a build without these wheels requires a full AMD installer that includes them.
 
-For an RX 6800 XT, this source tree also includes an experimental fast path for `kiyo-ltx-v1.2`.
-In a PowerShell window with the AMD Python environment active, run these commands from the repository root.
+On these cards, kiyo-ltx skips the two warm-up clips when running without compilation. On `gfx1031`
+and `gfx1032`, kiyo-ltx checks `torch._int_mm` and uses FP32 matrix products when it is unavailable.
 
-```powershell
-$env:ROCBLAS_USE_HIPBLASLT = '0'
-$env:KUKKIRI_LTX_COMPILE = '0'
-$env:KUKKIRI_GFX1030_LINEAR = 'torchops'
-python -m kukkiri restore input.mp4 --model kiyo-ltx-v1.2 -o output.mp4
-```
+On `gfx1030`, `kiyo-ltx-v1.2` automatically uses `torchops` with the standard adapter at strength 1.
+No environment variables or custom HIP build are required. It reuses quantized inputs and uses
+PyTorch operations for attention and mixed-precision VAE convolutions. Restored pixels can change.
+Temporary host buffers use at most 1 GiB of pinned memory. Set `KUKKIRI_PIN_GB=0` to disable pinning.
 
-Set these variables before starting Python. The `torchops` setting uses the rocBLAS library loaded by
-PyTorch for INT8 matrix products. It reuses quantized inputs and uses PyTorch operations for attention
-and mixed-precision VAE convolutions. Restored pixels can change. No custom HIP kernels need to be built.
-The fast path uses the standard adapter at strength 1, without compilation, full-frame restoration,
-low-VRAM VAE parking or on-demand adapter application. Other settings and a failed startup check
-fall back to automatic selection. The temporary host buffers use at most 1 GiB of pinned memory.
-Set `KUKKIRI_PIN_GB=0` to disable pinning.
+If `torchops` fails to load or restore a clip, kiyo-ltx retries with direct rocBLAS INT8 and then
+FP32 matrix products. The fallback stays active for the rest of the model's lifetime. Both INT8
+paths use the same rocBLAS library loaded by PyTorch. If its startup check fails, kiyo-ltx goes
+straight to FP32. Weights stay in INT8. Other adapters or strengths, full-frame restoration,
+low-VRAM VAE parking, on-demand adapter application and explicit compilation skip `torchops`.
 
-For a comparison with only the direct INT8 products, set `KUKKIRI_GFX1030_LINEAR=rocblas`.
-Close this PowerShell window and open a new one to restore the defaults.
+For developer diagnostics only, `KUKKIRI_GFX1030_LINEAR=rocblas` skips the extra PyTorch optimizations
+and `KUKKIRI_GFX1030_LINEAR=fp32` bypasses both INT8 paths. Leave the variable unset for automatic selection.
 
 Compared with an NVIDIA GPU:
 

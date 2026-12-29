@@ -27,11 +27,15 @@ LEAD_STRENGTH = 0.85
 _INT_MM_OK: dict[int, bool] = {}
 
 
-def _gfx103x(device: torch.device) -> bool:
+def _gfx_arch(device: torch.device) -> str:
     if device.type != "cuda" or not rocm():
-        return False
+        return ""
     arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", None) or ""
-    return arch.partition(":")[0] in ("gfx1030", "gfx1031", "gfx1032")
+    return arch.partition(":")[0]
+
+
+def _gfx103x(device: torch.device) -> bool:
+    return _gfx_arch(device) in ("gfx1030", "gfx1031", "gfx1032")
 
 
 def _int_mm_ok(device: torch.device) -> bool:
@@ -58,30 +62,29 @@ def _int_mm_ok(device: torch.device) -> bool:
 
 GFX1030_LINEAR = "rocblas"
 TORCHOPS = "torchops"
+FP32 = "fp32"
+_FALLBACK = {TORCHOPS: GFX1030_LINEAR, GFX1030_LINEAR: FP32}
 
 
 def _gfx1030_linear(device: torch.device, *, torchops_supported: bool = True) -> str:
+    if sys.platform not in ("win32", "linux") or _gfx_arch(device) != "gfx1030":
+        return "auto"
     mode = os.environ.get("KUKKIRI_GFX1030_LINEAR", "auto")
-    if mode == "auto":
-        return "auto"
-    if mode not in (GFX1030_LINEAR, TORCHOPS):
-        raise ValueError("KUKKIRI_GFX1030_LINEAR must be auto, rocblas or torchops")
-    if (sys.platform != "win32" or not _gfx103x(device)
-            or torch.cuda.get_device_properties(device).gcnArchName.partition(":")[0] != "gfx1030"):
-        return "auto"
-    if mode == TORCHOPS and not torchops_supported:
-        logger.info("kiyo-ltx: torchops unavailable for these model settings, using auto")
-        return "auto"
-    if os.environ.get("ROCBLAS_USE_HIPBLASLT") != "0":
-        logger.warning("kiyo-ltx: set ROCBLAS_USE_HIPBLASLT=0 before starting Python for direct rocBLAS, using auto")
-        return "auto"
+    if mode not in ("auto", GFX1030_LINEAR, TORCHOPS, FP32):
+        raise ValueError("KUKKIRI_GFX1030_LINEAR must be auto, rocblas, torchops or fp32")
+    if mode == FP32:
+        return FP32
     from kukkiri import _rocblas
 
-    if not _rocblas.available(device):
-        logger.warning("kiyo-ltx: direct rocBLAS INT8 check failed, using auto")
-        return "auto"
-    logger.info("kiyo-ltx: experimental gfx1030 backend %s", mode)
-    return mode
+    # Both fast paths depend on exactly the same signed INT8 product.
+    try:
+        available = _rocblas.available(device)
+    except torch.OutOfMemoryError:
+        available = False
+    if not available:
+        logger.warning("kiyo-ltx: direct rocBLAS INT8 check failed, using FP32")
+        return FP32
+    return TORCHOPS if torchops_supported and mode != GFX1030_LINEAR else GFX1030_LINEAR
 
 
 def _dequant_linear(rows, w):
@@ -96,8 +99,8 @@ class Int8Linear(torch.nn.Module):
                  backend: str = "auto") -> None:
         super().__init__()
         self.in_features, self.out_features = in_features, out_features
-        self.fp32_fallback = fp32_fallback
-        if backend not in ("auto", GFX1030_LINEAR, TORCHOPS):
+        self.fp32_fallback = fp32_fallback or backend == FP32
+        if backend not in ("auto", GFX1030_LINEAR, TORCHOPS, FP32):
             raise ValueError(f"Unsupported linear backend: {backend}")
         self.backend = backend
         self.register_buffer("weight", torch.empty(out_features, in_features, dtype=torch.int8))
@@ -121,7 +124,7 @@ class Int8Linear(torch.nn.Module):
 
             q, s = _gfx1030.quantize(self, x, rows)
             y = _rocblas.int_mm(q.contiguous(), self.weight).float().mul_(s).mul_(self.weight_scale)
-        elif self.backend == GFX1030_LINEAR or _int_mm_ok(rows.device):
+        elif self.backend == GFX1030_LINEAR or (self.backend == "auto" and _int_mm_ok(rows.device)):
             s = rows.abs().amax(-1, keepdim=True).float().clamp_min(1e-8) / 127.0
             q = (rows.float() / s).round().clamp(-127, 127).to(torch.int8)
             if self.backend == GFX1030_LINEAR:
@@ -803,38 +806,83 @@ def pad_len(n: int) -> int:
 
 class LtxRestorer:
     canvas = 512
+    _backend = "auto"
 
-    def __init__(self, weights_dir: str | Path, device: str = "cuda", compile: bool = True,
+    def __init__(self, weights_dir: str | Path, device: str = "cuda", compile: bool | None = None,
                  resident_blocks: int | None = None, strength: float = 1.0, adapter: Path | None = None,
                  map_blocks: bool = False, version: str | None = None, low_memory: bool = False,
                  full_frame: bool = False) -> None:
-        from ltx_core.model.video_vae.memory_efficient_decode import disable_memory_efficient_decode
-        from ltx_pipelines.utils.blocks import ImageConditioner, VideoDecoder
+        from kukkiri.weights import adapter_extra, lora_path
 
-        from kukkiri.weights import adapter_extra, lora_path, ltx_paths
-
-        tr, vae, prompt = ltx_paths(Path(weights_dir), version)
-        extra = adapter_extra(version, strength)
-        from kukkiri import health
-
-        health.pinned.update(bytes=0, refused="")
+        self.device, self.dtype = torch.device(device), torch.bfloat16
+        if compile is None:
+            compile = _gfx_arch(self.device) != "gfx1030"
         self.weights_dir, self.compiled, self.resident_blocks = weights_dir, compile, resident_blocks
         self.any_length = False
         self.strength, self.adapter, self.map_blocks, self.version = strength, adapter, map_blocks, version
         self.low_memory, self.full_frame = low_memory, full_frame
-        self.device, self.dtype = torch.device(device), torch.bfloat16
-        older = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] < 8
-        self.vae_dtype = torch.float16 if older else self.dtype
+        self._older = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] < 8
+        self.vae_dtype = torch.float16 if self._older else self.dtype
+        extra = adapter_extra(version, strength)
         standard_adapter = lora_path(weights_dir, version) if extra else None
-        backend = _gfx1030_linear(self.device, torchops_supported=(
-            not (older or compile or low_memory or map_blocks or full_frame) and version == "ltx-v1.2"
+        self._merge = (adapter or standard_adapter, extra) if extra else None
+        self._backend = _gfx1030_linear(self.device, torchops_supported=(
+            not (self._older or compile or low_memory or map_blocks or full_frame) and version == "ltx-v1.2"
             and strength == 1.0 and adapter in (None, standard_adapter)
         ))
+        self._load_with_fallback()
+
+    def _advance_backend(self, error: Exception) -> None:
+        # Never hide broken weights, a lost GPU context or the final FP32 error.
+        message = str(error)
+        if self._backend not in _FALLBACK or isinstance(error, (FileNotFoundError, PermissionError)):
+            raise error
+        if any(part in message.lower() for part in (
+            "kiyo-ltx adapter", "tensor missing", "error(s) in loading state_dict", "is incomplete",
+            "illegal memory access", "device-side assert", "context is destroyed",
+        )):
+            raise error
+        next_backend = _FALLBACK[self._backend]
+        logger.warning("kiyo-ltx: gfx1030 %s failed (%s), retrying with %s", self._backend, message, next_backend)
+        self._backend = next_backend
+
+    def _release_backend(self) -> None:
+        # The failed call and its traceback must be out of scope before collecting
+        # the old model, including its stream hooks and patched VAE forwards.
+        torch.cuda.synchronize(self.device)
+        for name in ("model", "encoder", "encode", "decoder", "context", "encoder_on_gpu", "decoder_on_gpu"):
+            setattr(self, name, None)
+        self.any_length = False
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch._C._host_emptyCache()
+
+    def _load_with_fallback(self) -> None:
+        while True:
+            try:
+                self._load_backend()
+                return
+            except (RuntimeError, ImportError, OSError, ValueError) as error:
+                self._advance_backend(error)
+            self._release_backend()
+
+    def _load_backend(self) -> None:
+        from ltx_core.model.video_vae.memory_efficient_decode import disable_memory_efficient_decode
+        from ltx_pipelines.utils.blocks import ImageConditioner, VideoDecoder
+
+        from kukkiri import health
+        from kukkiri.weights import ltx_paths
+
+        tr, vae, prompt = ltx_paths(Path(self.weights_dir), self.version)
+        health.pinned.update(bytes=0, refused="")
+        resident_blocks, low_memory = self.resident_blocks, self.low_memory
+        older, compile, backend = self._older, self.compiled, self._backend
+        if backend != "auto":
+            logger.info("kiyo-ltx: gfx1030 backend %s", backend)
         torchops = backend == TORCHOPS
         self.context = load_file(str(prompt))["video_encoding"].to(self.device, self.dtype)
         try:
-            self.model = _load_transformer(tr, self.device, resident_blocks,
-                                           (adapter or standard_adapter, extra) if extra else None, map_blocks, backend)
+            self.model = _load_transformer(tr, self.device, resident_blocks, self._merge, self.map_blocks, backend)
         except MemoryError as e:
             raise MemoryError("kiyo-ltx ran out of system memory: on this GPU it keeps part of the model in RAM (up to about "
                               "12 GB). Close other programs, or use kiyo-v4") from e
@@ -941,16 +989,26 @@ class LtxRestorer:
 
         token = None if getattr(self, "_warming", False) else limits.begin()
         try:
-            try:
-                with gpu_lock():
-                    return self._restore_canvas(crops, lead)
-            except torch.OutOfMemoryError:
-                pass
-            gc.collect()
-            torch.cuda.empty_cache()
-            logger.warning("kiyo-ltx: a clip ran out of GPU memory; cache cleared, trying it once more")
-            with gpu_lock():
-                return self._restore_canvas(crops, lead)
+            retried_oom = False
+            while True:
+                try:
+                    with gpu_lock():
+                        return self._restore_canvas(crops, lead)
+                except (RuntimeError, ImportError, OSError, ValueError) as error:
+                    if isinstance(error, torch.OutOfMemoryError) and not retried_oom:
+                        retried_oom = True
+                        retry_same = True
+                    else:
+                        self._advance_backend(error)
+                        retry_same = False
+                if retry_same:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    logger.warning("kiyo-ltx: a clip ran out of GPU memory, cache cleared, trying it once more")
+                else:
+                    self._release_backend()
+                    with torch.inference_mode(False):
+                        self._load_with_fallback()
         finally:
             limits.end(token)
 
