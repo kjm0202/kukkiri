@@ -1,0 +1,28 @@
+log file: <log> (restore)
+AMD: using GPU 1 (AMD Radeon RX 6800 XT, 16 GB); GPU 0 (AMD Radeon(TM) Graphics) is integrated. Set HIP_VISIBLE_DEVICES to choose another
+setup: kukkiri 0.19.10.dev10, kiyo-v4, Windows-11-10.0.26300-SP0, Python 3.12.10, app install, torch 2.14.0+rocm10.2.0, packages torchvision 0.29.0+rocm10.2.0 ltx-core 1.6.2 ltx-pipelines 1.6.2 transformers 5.17.0 av 18.1.0 numpy 2.3.5 rfdetr 1.10.1, GPU 0 AMD Radeon RX 6800 XT 16.0 GB (gfx1030), ROCm 7.17.26434, 63 GB RAM, settings KUKKIRI_LOG_DIR=<path> KUKKIRI_WEIGHTS_ROOT=<path> PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.7, options bitrate=auto codec=h264 detector=auto duration=auto full-frame=off gpu=auto gpu-memory=auto gpu-time=auto gpus=auto keep-fps=off low-ram=off ltx-min-size=9 ltx-strength=1 max-1080p=off patch=off previews=off quality=same ram=auto restart=off sensitivity=high skip-check=off start=auto threshold=auto vr=auto vr-lens=equirect
+<site-packages>\torch\jit\_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+<site-packages>\torch\jit\_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+[06:29:56] [WARNING] rf-detr - Using a different number of positional encodings than DINOv2, which means we're not loading DINOv2 backbone weights. This is not a problem if finetuning a pretrained RF-DETR model.
+[06:29:56] [WARNING] rf-detr - Using patch size 12 instead of 14, which means we're not loading DINOv2 backbone weights. This is not a problem if finetuning a pretrained RF-DETR model.
+[06:29:56] [WARNING] rf-detr - Checkpoint has 3 classes but model is configured for 90. Using checkpoint class count (3). Pass num_classes=3 to suppress this warning.
+<site-packages>\torch\backends\cudnn\__init__.py:177: UserWarning: cuDNN Benchmark limit is not supported in MIOpen and will have no effect. (Triggered internally at <torch-source>/torch/csrc/cuda/Module.cpp:2178.)
+  torch._C._cuda_set_cudnn_benchmark_limit(_benchmark_limit)
+<site-packages>\kukkiri\detector.py:101: UserWarning: The given NumPy array is not writable, and PyTorch does not support non-writable tensors. This means writing to this tensor will result in undefined behavior. You may want to copy the array to protect its data or make it writable before converting it to a tensor. This type of warning will be suppressed for the rest of this program. (Triggered internally at <torch-source>/torch/csrc/utils/tensor_numpy.cpp:219.)
+  t = (f if isinstance(f, torch.Tensor) else torch.from_numpy(f)).to(dev, non_blocking=True)
+check: mosaic on 100.0% of keyframes, uncensored on 0.0% (1 keyframes, 21 s)
+input: .mp4 file, 768x768, 24.000 fps, 3 s, 72 frames, 2.0 Mbps, 0.00 GB, <redacted> free on the temp drive, <redacted> free on the output drive
+watch it while it restores: open <folder 1>.part in VLC once it appears
+preparing:   0.0%
+kukkiri.remaster: kiyo on a 16 GB GPU: batch 1, 2 GB of frames on the GPU
+[06:30:02] [WARNING] rf-detr - Using a different number of positional encodings than DINOv2, which means we're not loading DINOv2 backbone weights. This is not a problem if finetuning a pretrained RF-DETR model.
+[06:30:02] [WARNING] rf-detr - Using patch size 12 instead of 14, which means we're not loading DINOv2 backbone weights. This is not a problem if finetuning a pretrained RF-DETR model.
+[06:30:02] [WARNING] rf-detr - Checkpoint has 3 classes but model is configured for 90. Using checkpoint class count (3). Pass num_classes=3 to suppress this warning.
+kukkiri.remaster: remaster <video 1>.mp4: 72 frames @ 24.000 fps, 768p, thr 0.28, batch 8
+kukkiri.remaster: encode: source 2.02 Mbps -> cap 2.022629 Mbps
+remaster:   1.4%
+kukkiri.remaster: remaster (detect + restore + encode): 6.1 s, {"n_frames": 72, "n_detections": 97, "n_tracks": 1, "n_cuts": 0, "n_windows": 1, "n_frames_touched": 72}
+remux: 100.0%
+done: <folder 1> (72 of 72 frames restored, 7 s)
